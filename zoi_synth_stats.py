@@ -104,10 +104,12 @@ def wide(table, value, keys):
 
 def main():
     ap = argparse.ArgumentParser(prog="zoi_synth_stats")
-    ap.add_argument("--m200", nargs="*", default=[os.path.join("results", "synth_m200", "synth_*.csv")])
-    ap.add_argument("--m400", nargs="*", default=[os.path.join("results", "synth_m400", "synth_*.csv")])
-    ap.add_argument("--single4000", nargs="*", default=[os.path.join("results", "synth_single4000", "synth_*.csv")])
-    ap.add_argument("--m800", nargs="*", default=[os.path.join("results", "synth_m800", "synth_*.csv")])
+    root = os.path.join("results", "s5")
+    m200 = [os.path.join(root, p, "*", "synth_*.csv") for p in ("core200", "core200_single")]
+    ap.add_argument("--m200", nargs="*", default=m200)
+    ap.add_argument("--m400", nargs="*", default=[os.path.join(root, "core400", "*", "synth_*.csv")])
+    ap.add_argument("--single4000", nargs="*", default=[os.path.join(root, "core400_single", "*", "synth_*.csv")])
+    ap.add_argument("--m800", nargs="*", default=[os.path.join(root, "core800", "*", "synth_*.csv")])
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--noisy", type=float, default=0.2)
     ap.add_argument("--out", default=os.path.join("results", "synth_stats"))

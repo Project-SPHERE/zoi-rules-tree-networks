@@ -1,6 +1,10 @@
 data/
+example_data/
 results/*
 !results/rate/
-!results/synth_stats/
-!results/transfer_summary/
+!results/final_rule/
+!results/transfer_stats/
+!results/synth_report/
+!results/scale/
+results/scale/data_n*/
 __pycache__/

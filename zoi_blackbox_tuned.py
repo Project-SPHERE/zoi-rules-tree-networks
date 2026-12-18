@@ -85,9 +85,12 @@ def main():
                 (f1, thr, params), rows = tune(X, y, g, name, a)
                 model = make(name, params, a).fit(X, y)
                 Xt, yt, _ = bb.stack(test, G, sym)
-                met = z.metrics(yt, model.predict_proba(Xt)[:, 1] >= thr)
+                proba = model.predict_proba(Xt)[:, 1]
+                met = z.metrics(yt, proba >= thr)
+                full = bb.save_scores(a.out, name, by, held, train, test, proba - thr)
                 done.append({"by": by, "held_out": held, "model": name, "F1": round(met["F1"], 4),
                              "MCC": round(met["MCC"], 4), "errors": met["errors"],
+                             **{k: round(full[k], 5) for k in bb.EXTRA},
                              "params": json.dumps(params, sort_keys=True), "inner_F1": round(f1, 4),
                              "threshold": round(thr, 4), "nodes": bb.size(model),
                              "seconds": round(time.time() - t0, 1)})

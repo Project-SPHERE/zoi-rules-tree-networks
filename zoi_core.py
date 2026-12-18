@@ -3,8 +3,10 @@ import io
 import math
 import os
 import re
+import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -20,8 +22,12 @@ TRANSFORMS = {
     "sq": lambda x: x * x,
     "sqrt": lambda x: np.sqrt(np.maximum(x, 1e-12)),
     "log": lambda x: np.log(np.maximum(x, 1e-12)),
+    "cube": lambda x: x * x * x,
+    "inv": lambda x: 1.0 / np.maximum(x, 1e-12),
+    "tlog": lambda x: x * np.log(np.maximum(x, 1e-12)),
 }
-POSITIVE_ONLY = {"sqrt", "log"}
+POSITIVE_ONLY = {"sqrt", "log", "inv", "tlog", "pow"}
+POW_RANGE = (20, 150)
 for _p in (25, 33, 67, 75, 125, 150):
     TRANSFORMS[f"p{_p:03d}"] = (lambda q: lambda x: np.power(np.maximum(x, 1e-12), q))(_p / 100)
     POSITIVE_ONLY.add(f"p{_p:03d}")
@@ -117,6 +123,10 @@ def plot_type(plot):
     return plot.name.split("_")[0]
 
 
+def free_exponent(t):
+    return t == "pow" or (len(t) == 4 and t[0] == "g" and t[1:].isdigit())
+
+
 @dataclass(frozen=True)
 class Form:
     node: tuple = ()
@@ -135,7 +145,8 @@ class Form:
         return len(self.node) + len(self.pair)
 
     def n_coef(self, G):
-        return sum(G if s == "sp" else 1 for _, _, s in self.node) + len(self.pair)
+        return (sum(G if s == "sp" else 1 for _, _, s in self.node) + len(self.pair)
+                + sum(1 for _, t, _ in self.node if free_exponent(t)))
 
     def terms(self):
         return {f"{a}" if t == "id" else f"{t}({a})" for a, t, _ in self.node if a != "1"} | \
@@ -177,12 +188,15 @@ class Library:
 
 
 def make_library(plots, attrs=NUMERIC, transforms=("id", "sq", "sqrt", "log"), pair_ops=("absdiff", "prod"),
-                 same_species=True, species=True):
+                 same_species=True, species=True, pow_attrs=("dbh",)):
     node = []
     for a in attrs:
         vals = np.concatenate([p.attrs[a] for p in plots])
+        binary = set(np.unique(vals).tolist()) <= {0.0, 1.0}
         for t in transforms:
             if t in POSITIVE_ONLY and vals.min() <= 0:
+                continue
+            if (binary and t != "id") or (t == "pow" and a not in pow_attrs):
                 continue
             node.append((a, t))
     pair = [(a, op) for a in attrs for op in pair_ops]
@@ -194,8 +208,9 @@ def make_library(plots, attrs=NUMERIC, transforms=("id", "sq", "sqrt", "log"), p
 def make_scales(plots, lib):
     sc = {("1", "id"): 1.0}
     for a, t in lib.node:
-        v = np.concatenate([TRANSFORMS[t](p.attrs[a]) for p in plots])
-        sc[(a, t)] = float(np.max(np.abs(v))) or 1.0
+        for tt in ([f"g{k:03d}" for k in range(POW_RANGE[0], POW_RANGE[1] + 1)] if t == "pow" else [t]):
+            v = np.concatenate([TRANSFORMS[tt](p.attrs[a]) for p in plots])
+            sc[(a, tt)] = float(np.max(np.abs(v))) or 1.0
     for a, op in lib.pair:
         if a == "species":
             sc[(a, op)] = 1.0
@@ -244,6 +259,59 @@ def stack(plots, form, scales, G):
     return X, d, y
 
 
+def has_pow(form):
+    return any(t == "pow" for _, t, _ in form.node)
+
+
+def with_exponents(form, ks):
+    return Form.make([(a, f"g{ks[a]:03d}" if t == "pow" else t, s) for a, t, s in form.node], form.pair)
+
+
+def _golden_int(f, a, b):
+    phi = (math.sqrt(5) - 1) / 2
+    while b - a > 3:
+        c = int(round(b - phi * (b - a)))
+        e = max(int(round(a + phi * (b - a))), c + 1)
+        if f(c) <= f(e):
+            b = e
+        else:
+            a = c
+    return min(range(a, b + 1), key=lambda k: (f(k), k))
+
+
+def resolve(form, plots, scales, G, C=1000.0, eps=1e-3, rows=None):
+    attrs = sorted({a for a, t, _ in form.node if t == "pow"})
+    ks = {a: 60 for a in attrs}
+    d = np.concatenate([p.d for p in plots])
+    y = np.concatenate([p.y for p in plots])
+    cache = {}
+
+    def objective(kk):
+        key = tuple(sorted(kk.items()))
+        if key not in cache:
+            X = np.vstack([design(p, with_exponents(form, kk), scales, G) for p in plots])
+            if rows is None:
+                try:
+                    theta, _, s, _, viol = solve(X, d, y, margin=False, C=C, eps=eps)
+                    cache[key] = (viol, s)
+                except RuntimeError:
+                    cache[key] = (np.inf, None)
+            else:
+                res = _lp(X, d, y, rows, False, C, eps, 5.0, None)
+                cache[key] = (res.fun if res.status == 0 else np.inf,
+                              X @ res.x[:X.shape[1]] - d if res.status == 0 else None)
+        return cache[key][0]
+
+    coarse = list(range(POW_RANGE[0] + 10, POW_RANGE[1] + 1, 20))
+    for _ in range(2 if len(attrs) > 1 else 1):
+        for a in attrs:
+            f = (lambda at: lambda k: objective({**ks, at: k}))(a)
+            best = min(coarse, key=lambda k: (f(k), k))
+            ks[a] = best if rows is not None else _golden_int(f, max(POW_RANGE[0], best - 20),
+                                                               min(POW_RANGE[1], best + 20))
+    return with_exponents(form, ks), {a: k / 100 for a, k in ks.items()}, cache[tuple(sorted(ks.items()))][1]
+
+
 def owners(plots):
     return (np.concatenate([np.full(p.m, k) for k, p in enumerate(plots)]),
             np.concatenate([np.arange(p.m) for p in plots]))
@@ -255,7 +323,7 @@ def _lp(X, d, y, rows, margin, C, eps, t_max, theta_lb, method="highs"):
     Xw = X[rows]
     A_theta = csr_matrix(Xw.multiply(sign[:, None])) if issparse(Xw) else csr_matrix(Xw * sign[:, None])
     A = hstack([A_theta, csr_matrix(np.ones((k, 1))), -identity(k, format="csr")], format="csr")
-    b = np.where(y[rows], -d[rows], d[rows] - eps)
+    b = np.where(y[rows], -d[rows], d[rows]) - 0.5 * eps
     c = np.r_[np.zeros(p), -1.0 if margin else 0.0, np.full(k, C)]
     bounds = [(theta_lb, None)] * p + [(0.0, t_max if margin else 0.0)] + [(0.0, None)] * k
     return linprog(c, A_ub=A, b_ub=b, bounds=bounds, method=method)
@@ -270,10 +338,11 @@ def _initial_rows(d, y, size):
     return np.sort(np.argsort(np.abs(d - thr))[:size])
 
 
-def solve(X, d, y, margin=True, C=1000.0, eps=1e-3, t_max=5.0, theta_lb=None, init=1500, add=1500, max_iter=100):
+def solve(X, d, y, margin=True, C=1000.0, eps=1e-3, t_max=5.0, theta_lb=None, init=1500, add=1500, max_iter=100,
+          info=None):
     m, p = len(d), X.shape[1]
     rows = np.arange(m) if m <= init else _initial_rows(d, y, init)
-    for _ in range(max_iter):
+    for it in range(max_iter):
         for method in ("highs", "highs-ds", "highs-ipm"):
             res = _lp(X, d, y, rows, margin, C, eps, t_max, theta_lb, method)
             if res.status == 0:
@@ -282,14 +351,16 @@ def solve(X, d, y, margin=True, C=1000.0, eps=1e-3, t_max=5.0, theta_lb=None, in
             raise RuntimeError(res.message)
         theta, t = res.x[:p], res.x[p]
         s = X @ theta - d
-        need = np.where(y, t - s, s + eps + t)
+        gap = np.where(y, t + 0.5 * eps - s, s + 0.5 * eps + t)
+        need = gap.copy()
         need[rows] = -np.inf
         out = np.flatnonzero(need > 1e-9)
         if out.size == 0:
             duals = np.zeros(m)
             duals[rows] = -res.ineqlin.marginals
-            violation = float(np.maximum(np.where(y, t - s, s + eps + t), 0).sum())
-            return theta, float(t), s, duals, violation
+            if info is not None:
+                info.update({"rows": len(rows), "pairs": m, "iterations": it + 1})
+            return theta, float(t), s, duals, float(np.maximum(gap, 0).sum())
         rows = np.union1d(rows, out[np.argsort(-need[out])[:add]])
     raise RuntimeError("constraint generation did not converge")
 
@@ -309,7 +380,7 @@ class Model:
         return design(plot, self.form, self.scales, self.G) @ self.theta - plot.d
 
     def predict(self, plot):
-        return self.score(plot) > -0.5 * self.eps
+        return self.score(plot) >= 0
 
     def coefficients(self):
         rows, k = [], 0
@@ -341,10 +412,12 @@ class Model:
 
 
 def fit(form, plots, scales, G, labels, margin=True, C=1000.0, eps=1e-3):
+    if has_pow(form):
+        form = resolve(form, plots, scales, G, C=C, eps=eps)[0]
     X, d, y = stack(plots, form, scales, G)
     theta, t, s, _, viol = solve(X, d, y, margin=margin, C=C, eps=eps)
     model = Model(form, theta, t, viol, scales, G, labels, eps)
-    return model, metrics(y, s > -0.5 * eps)
+    return model, metrics(y, s >= 0)
 
 
 def metrics(y, p):
@@ -352,11 +425,35 @@ def metrics(y, p):
     tp, fp = int(np.sum(y & p)), int(np.sum(~y & p))
     fn, tn = int(np.sum(y & ~p)), int(np.sum(~y & ~p))
     den = math.sqrt(float(tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
+    rec = tp / (tp + fn) if tp + fn else 0.0
+    spec = tn / (tn + fp) if tn + fp else 0.0
     return {"F1": 2 * tp / (2 * tp + fp + fn) if tp else 0.0,
             "MCC": (tp * tn - fp * fn) / den if den else 0.0,
             "precision": tp / (tp + fp) if tp + fp else 0.0,
-            "recall": tp / (tp + fn) if tp + fn else 0.0,
-            "errors": fp + fn}
+            "recall": rec, "specificity": spec, "balanced_accuracy": 0.5 * (rec + spec),
+            "errors": fp + fn, "TP": tp, "FP": fp, "FN": fn, "TN": tn}
+
+
+def ranking(y, score):
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    y = np.asarray(y, bool)
+    if y.all() or not y.any():
+        return {"ROC_AUC": float("nan"), "PR_AUC": float("nan")}
+    return {"ROC_AUC": float(roc_auc_score(y, score)), "PR_AUC": float(average_precision_score(y, score))}
+
+
+def assess(y, score, d=None, near=None):
+    y, score = np.asarray(y, bool), np.asarray(score, float)
+    out = {**metrics(y, score >= 0), **ranking(y, score)}
+    if near is not None and d is not None:
+        k = np.asarray(d) <= near
+        out.update({f"near_{key}": v for key, v in {**metrics(y[k], score[k] >= 0), **ranking(y[k], score[k])}.items()})
+        out["near_pairs"] = int(k.sum())
+    return out
+
+
+def longest_edge(plots):
+    return float(max(p.d[p.y].max() for p in plots if p.y.any()))
 
 
 def evaluate(predict, plots, truth=None):
@@ -384,32 +481,53 @@ class SearchConfig:
     p_species: float = 0.5
     screen: float = 0.05
     C: float = 1000.0
+    eps: float = 1e-3
+    audit: float = 0.0
 
 
 class Searcher:
-    def __init__(self, plots, lib, scales, G, labels, cfg, rng):
+    def __init__(self, plots, lib, scales, G, labels, cfg, rng, audit_rng=None):
         self.plots, self.lib, self.scales, self.G, self.labels = plots, lib, scales, G, labels
         self.cfg, self.rng = cfg, rng
+        self.audit_rng = audit_rng if audit_rng is not None else np.random.default_rng(0)
         self.archive = {}
         self.attempts = 0
         self.best = None
+        self.t0 = time.process_time()
         self.d = np.concatenate([p.d for p in plots])
         self.y = np.concatenate([p.y for p in plots])
         self.rows0 = _initial_rows(self.d, self.y, 1500) if len(self.d) > 1500 else np.arange(len(self.d))
 
-    def _record(self, form, s, approx):
-        m = metrics(self.y, s > -0.5e-3)
+    def _record(self, form, s, approx, gamma=None):
+        m = metrics(self.y, s >= 0)
         return {"form": form, "key": form.key(), "F1": m["F1"], "MCC": m["MCC"], "errors": m["errors"],
-                "coef": form.n_coef(self.G), "terms": form.n_terms(), "approx": approx}
+                "coef": form.n_coef(self.G), "terms": form.n_terms(), "approx": approx,
+                "gamma": None if not gamma else ";".join(f"{a}={g:.2f}" for a, g in sorted(gamma.items()))}
 
-    def exact(self, form):
+    def _store(self, rec):
+        old = self.archive.get(rec["key"])
+        if old is None:
+            rec.update({"order": len(self.archive), "F1_eval": rec["F1"], "time": time.process_time() - self.t0,
+                        "screened": rec["approx"]})
+        else:
+            rec.update({k: old.get(k) for k in ("order", "F1_eval", "time", "screened", "audit_F1")})
+            rec["gamma"] = rec.get("gamma") or old.get("gamma")
+        self.archive[rec["key"]] = rec
+        return rec
+
+    def _exact_s(self, form):
+        if has_pow(form):
+            _, gamma, s = resolve(form, self.plots, self.scales, self.G, C=self.cfg.C, eps=self.cfg.eps)
+            return (np.full(len(self.d), -1.0) if s is None else s), gamma
         X = np.vstack([design(p, form, self.scales, self.G) for p in self.plots])
         try:
-            s = X @ solve(X, self.d, self.y, margin=False, C=self.cfg.C)[0] - self.d
+            return X @ solve(X, self.d, self.y, margin=False, C=self.cfg.C, eps=self.cfg.eps)[0] - self.d, None
         except RuntimeError:
-            s = np.full(len(self.d), -1.0)
-        rec = self._record(form, s, False)
-        self.archive[rec["key"]] = rec
+            return np.full(len(self.d), -1.0), None
+
+    def exact(self, form):
+        s, gamma = self._exact_s(form)
+        rec = self._store(self._record(form, s, False, gamma))
         self.best = rec["F1"] if self.best is None else max(self.best, rec["F1"])
         return rec
 
@@ -419,13 +537,17 @@ class Searcher:
         if k in self.archive:
             return self.archive[k]
         if self.best is not None and self.cfg.screen > 0 and len(self.d) > len(self.rows0):
-            X = np.vstack([design(p, form, self.scales, self.G) for p in self.plots])
-            res = _lp(X, self.d, self.y, self.rows0, False, self.cfg.C, 1e-3, 5.0, None)
+            fa = form
+            if has_pow(form):
+                fa = resolve(form, self.plots, self.scales, self.G, C=self.cfg.C, eps=self.cfg.eps, rows=self.rows0)[0]
+            X = np.vstack([design(p, fa, self.scales, self.G) for p in self.plots])
+            res = _lp(X, self.d, self.y, self.rows0, False, self.cfg.C, self.cfg.eps, 5.0, None)
             if res.status == 0:
                 rec = self._record(form, X @ res.x[:X.shape[1]] - self.d, True)
                 if rec["F1"] < self.best - self.cfg.screen:
-                    self.archive[k] = rec
-                    return rec
+                    if self.cfg.audit > 0 and self.audit_rng.random() < self.cfg.audit:
+                        rec["audit_F1"] = metrics(self.y, self._exact_s(form)[0] >= 0)["F1"]
+                    return self._store(rec)
         return self.exact(form)
 
     def finalise(self):
@@ -468,7 +590,8 @@ class Searcher:
             genes = [("n", g) for g in node] + [("p", g) for g in sorted(pair)]
             kind, g = genes[self.rng.integers(len(genes))]
             (node.pop(g) if kind == "n" else pair.discard(g))
-        while sum(self.G if s == "sp" else 1 for s in node.values()) + len(pair) > self.cfg.max_coef:
+        while (sum(self.G if s == "sp" else 1 for s in node.values()) + len(pair)
+               + sum(1 for _, t in node if t == "pow")) > self.cfg.max_coef:
             sp = [g for g, s in node.items() if s == "sp"]
             if not sp:
                 break
@@ -565,13 +688,20 @@ def pareto(archive):
     return front
 
 
+ARCHIVE_FIELDS = ("form", "key", "F1", "coef", "terms", "approx", "order", "F1_eval", "time", "screened", "audit_F1",
+                  "gamma")
+
+
 def search_task(args):
     plots, lib, scales, G, labels, cfg, seed = args
-    archive = Searcher(plots, lib, scales, G, labels, cfg, np.random.default_rng(seed)).run()
+    wall, cpu = time.perf_counter(), time.process_time()
+    archive = Searcher(plots, lib, scales, G, labels, cfg, np.random.default_rng(seed),
+                       np.random.default_rng([seed, 7])).run()
     sel = select(archive, cfg.delta)
-    return {"selected": sel["form"], "F1": sel["F1"], "evals": len(archive),
+    return {"selected": sel["form"], "F1": sel["F1"], "evals": len(archive), "seed": seed,
             "front": [(r["form"], r["F1"], r["coef"]) for r in pareto(archive)],
-            "archive": [{k: r[k] for k in ("form", "key", "F1", "coef", "terms", "approx")} for r in archive.values()]}
+            "archive": [{k: r.get(k) for k in ARCHIVE_FIELDS} for r in archive.values()],
+            "cpu": time.process_time() - cpu, "wall": time.perf_counter() - wall}
 
 
 def union_select(runs, delta):
@@ -606,8 +736,19 @@ def single_search(plots, lib, scales, G, labels, cfg, seed=0):
     return search_task((plots, lib, scales, G, labels, cfg, seed))
 
 
-def stability(plots, lib, scales, G, labels, cfg, B=10, jobs=1, seed=0, tau=None, pi=0.6, alpha=0.05, calib=20,
-              final="terms", subsample=True, calib_complete=False):
+def fit_task(args):
+    form, plots, scales, G, labels, C, eps = args
+    return fit(form, plots, scales, G, labels, margin=True, C=C, eps=eps)
+
+
+def fit_many(forms, plot_sets, scales, G, labels, C, eps, jobs):
+    jobs = jobs if any(has_pow(f) for f in forms) else 1
+    return run_tasks(fit_task, [(f, ps, scales, G, labels, C, eps) for f, ps in zip(forms, plot_sets)], jobs)
+
+
+def stability(plots, lib, scales, G, labels, cfg, B=10, jobs=1, seed=0, tau=None, pi=0.6, alpha=0.05, calib=0,
+              final="terms", subsample=True, calib_complete=False, tau_q=0.05, icpt_mode="fit"):
+    wall = time.perf_counter()
     rng = np.random.default_rng(seed)
     tasks, calib_sets = [], []
     for _ in range(B):
@@ -619,19 +760,20 @@ def stability(plots, lib, scales, G, labels, cfg, B=10, jobs=1, seed=0, tau=None
     R = len(chosen)
     uniq = sorted(set(chosen), key=lambda f: (f.n_coef(G), f.n_terms(), f.key()))
     preds, full = {}, {}
-    for f in uniq:
-        model, m = fit(f, plots, scales, G, labels, margin=True, C=cfg.C)
+    for f, (model, m) in zip(uniq, fit_many(uniq, [plots] * len(uniq), scales, G, labels, cfg.C, cfg.eps, jobs)):
         full[f] = (model, m)
         preds[f] = np.concatenate([model.predict(p) for p in plots])
     top = max(uniq, key=lambda f: (chosen.count(f), -f.n_coef(G)))
-    if tau is None:
-        if calib_complete:
-            present = set(np.concatenate([p.group for p in plots]).tolist())
-            full_sets = [h for h in calib_sets if set(np.concatenate([q.group for q in h]).tolist()) >= present]
-            calib_sets = full_sets or calib_sets
-        jac = [jaccard(np.concatenate([fit(top, h, scales, G, labels, margin=True, C=cfg.C)[0].predict(p)
-                                       for p in plots]), preds[top]) for h in calib_sets[:calib]]
-        tau = float(np.quantile(jac, 0.05))
+    if calib_complete:
+        present = set(np.concatenate([p.group for p in plots]).tolist())
+        full_sets = [h for h in calib_sets if set(np.concatenate([q.group for q in h]).tolist()) >= present]
+        calib_sets = full_sets or calib_sets
+    if calib:
+        calib_sets = calib_sets[:calib]
+    jac = [jaccard(np.concatenate([mh.predict(p) for p in plots]), preds[top])
+           for mh, _ in fit_many([top] * len(calib_sets), calib_sets, scales, G, labels, cfg.C, cfg.eps, jobs)]
+    tau_auto = float(np.quantile(jac, tau_q))
+    tau = tau_auto if tau is None else float(tau)
     classes = []
     for f in uniq:
         for cl in classes:
@@ -681,10 +823,18 @@ def stability(plots, lib, scales, G, labels, cfg, B=10, jobs=1, seed=0, tau=None
     model, mode, final_form = full[winner["representative"]][0], "class", winner["representative"]
     terms_form, terms_model, terms_F1 = None, None, None
     if final == "terms" and stable_terms:
-        scope = max(sorted(set(icpt)), key=icpt.count) if icpt else "all"
-        final_form = Form.make([("1", "id", scope)] + [r["gene"] for r in stable_terms if len(r["gene"]) == 3],
-                               [r["gene"] for r in stable_terms if len(r["gene"]) == 2])
-        cand, cand_m = fit(final_form, plots, scales, G, labels, margin=True, C=cfg.C)
+        node_genes = [r["gene"] for r in stable_terms if len(r["gene"]) == 3]
+        pair_genes = [r["gene"] for r in stable_terms if len(r["gene"]) == 2]
+        if icpt_mode == "count":
+            scope = max(sorted(set(icpt)), key=icpt.count) if icpt else "all"
+            cands = [Form.make([("1", "id", scope)] + node_genes, pair_genes)]
+        else:
+            cands = [Form.make([("1", "id", s)] + node_genes, pair_genes) for s in ("all", "sp")]
+        fitted = fit_many(cands, [plots] * len(cands), scales, G, labels, cfg.C, cfg.eps, jobs)
+        best = max(m["F1"] for _, m in fitted)
+        k = min((i for i in range(len(cands)) if fitted[i][1]["F1"] >= best - cfg.delta),
+                key=lambda i: (cands[i].n_coef(G), -fitted[i][1]["F1"]))
+        final_form, (cand, cand_m) = cands[k], fitted[k]
         terms_form, terms_model, terms_F1 = final_form, cand, cand_m["F1"]
         if cand_m["F1"] >= full[winner["representative"]][1]["F1"] - cfg.delta:
             model, mode = cand, "terms"
@@ -693,12 +843,14 @@ def stability(plots, lib, scales, G, labels, cfg, B=10, jobs=1, seed=0, tau=None
     out = {"runs": runs, "R": R, "classes": table, "stable": bool(stable), "winner": winner,
            "model": model, "final_mode": mode, "final_form": final_form, "stable_terms": stable_terms,
            "term_freq": term_freq, "structural": structural, "q": q, "p": p_lib, "bound": bound, "tau": tau,
+           "tau_auto": tau_auto, "tau_q": tau_q, "calib_jaccard": jac, "top": top.key(),
            "terms_form": terms_form, "terms_model": terms_model, "terms_F1": terms_F1,
-           "class_F1": full[winner["representative"]][1]["F1"]}
+           "class_F1": full[winner["representative"]][1]["F1"],
+           "cpu": float(sum(r["cpu"] for r in runs)), "wall": time.perf_counter() - wall}
     if not subsample:
         u = union_select(runs, cfg.delta)
         out["union_form"], out["union_model"] = u["form"], fit(u["form"], plots, scales, G, labels, margin=True,
-                                                               C=cfg.C)[0]
+                                                               C=cfg.C, eps=cfg.eps)[0]
     return out
 
 
@@ -747,51 +899,127 @@ def certified(model, plot, pos_error, errors=None):
     if errors:
         u = node_uncertainty(model, plot, errors)
         bound = bound + u[plot.i] + u[plot.j] + pair_uncertainty(model, plot, errors)
-    return np.abs(s + 0.5 * model.eps) > bound
+    return np.where(s >= 0, s >= bound, s < -bound)
 
 
-def certificate_table(model, plots, pos_errors=(0.25, 0.5, 1.0), errors=None):
+def certificate_table(model, plots, pos_errors=(0.25, 0.5, 1.0), errors=None, near=None):
+    y = np.concatenate([p.y for p in plots])
+    pred = np.concatenate([model.predict(p) for p in plots])
+    d = np.concatenate([p.d for p in plots])
+    near = longest_edge(plots) if near is None else near
+    groups = {"observed_edges": y, "predicted_edges": pred, "correct_edges": y & pred,
+              "near_non_edges": ~y & (d <= near), "correct_near_non_edges": ~y & ~pred & (d <= near),
+              "non_edges": ~y, "errors": y != pred}
     rows = []
     for e in pos_errors:
         cert = np.concatenate([certified(model, p, e, errors) for p in plots])
-        y = np.concatenate([p.y for p in plots])
-        rows.append({"position_error_m": e, "certified_edges": float(cert[y].mean()),
-                     "certified_pairs": float(cert.mean()), "uncertified_edges": int((~cert & y).sum())})
+        row = {"position_error_m": e}
+        for name, mask in groups.items():
+            n, c = int(mask.sum()), int((cert & mask).sum())
+            row.update({f"{name}": n, f"{name}_certified": c, f"{name}_share": c / n if n else float("nan")})
+        rows.append(row)
     return rows
 
 
-def _infeasible(X, d, y, rows, eps):
+def _system(X, d, y, rows, margin=0.0):
     rows = np.asarray(rows)
     sign = np.where(y[rows], -1.0, 1.0)
-    A = X[rows] * sign[:, None]
-    b = np.where(y[rows], -d[rows], d[rows] - eps)
-    res = linprog(np.zeros(X.shape[1]), A_ub=A, b_ub=b, bounds=[(None, None)] * X.shape[1], method="highs")
+    Xr = X[rows]
+    A = Xr.multiply(sign[:, None]).toarray() if issparse(Xr) else np.asarray(Xr) * sign[:, None]
+    return A, np.where(y[rows], -d[rows], d[rows]) - 0.5 * margin
+
+
+def _infeasible(X, d, y, rows, margin=0.0, theta_lb=None):
+    A, b = _system(X, d, y, rows, margin)
+    res = linprog(np.zeros(A.shape[1]), A_ub=A, b_ub=b, bounds=[(theta_lb, None)] * A.shape[1], method="highs")
     return res.status == 2
 
 
-def max_separation(X, d, y, rows=None):
+def max_separation(X, d, y, rows=None, theta_lb=None, cap=1.0):
     rows = np.arange(len(d)) if rows is None else np.asarray(rows)
-    Xr, dr, yr = X[rows], d[rows], y[rows]
-    A = np.vstack([np.c_[-Xr[yr], np.zeros(int(yr.sum()))], np.c_[Xr[~yr], np.ones(int((~yr).sum()))]])
-    b = np.r_[-dr[yr], dr[~yr]]
+    yr = y[rows]
+    sign = np.where(yr, -1.0, 1.0)
+    Xr = X[rows]
+    A_theta = csr_matrix(Xr.multiply(sign[:, None])) if issparse(Xr) else csr_matrix(np.asarray(Xr) * sign[:, None])
+    A = hstack([A_theta, csr_matrix(np.ones((len(rows), 1)))], format="csr")
+    b = np.where(yr, -d[rows], d[rows])
     res = linprog(np.r_[np.zeros(X.shape[1]), -1.0], A_ub=A, b_ub=b,
-                  bounds=[(None, None)] * X.shape[1] + [(0.0, 1.0)], method="highs")
-    return float(res.x[-1]) if res.status == 0 else 0.0
+                  bounds=[(theta_lb, None)] * X.shape[1] + [(None, cap)], method="highs")
+    return float(res.x[-1]) if res.status == 0 else float("nan")
+
+
+def _nullspace(M, n):
+    rows = [list(r) for r in M]
+    pivots, r = [], 0
+    for c in range(n):
+        piv = next((i for i in range(r, len(rows)) if rows[i][c] != 0), None)
+        if piv is None:
+            continue
+        rows[r], rows[piv] = rows[piv], rows[r]
+        inv = 1 / rows[r][c]
+        rows[r] = [v * inv for v in rows[r]]
+        for i in range(len(rows)):
+            if i != r and rows[i][c] != 0:
+                f = rows[i][c]
+                rows[i] = [a - f * b for a, b in zip(rows[i], rows[r])]
+        pivots.append(c)
+        r += 1
+        if r == len(rows):
+            break
+    basis = []
+    for fc in (c for c in range(n) if c not in pivots):
+        v = [Fraction(0)] * n
+        v[fc] = Fraction(1)
+        for i, pc in enumerate(pivots):
+            v[pc] = -rows[i][fc]
+        basis.append(v)
+    return basis
+
+
+def farkas_certificate(X, d, y, rows):
+    A, b = _system(X, d, y, rows, 0.0)
+    k, p = A.shape
+    Ae = [[Fraction(float(A[i, j])) for i in range(k)] for j in range(p)]
+    be = [Fraction(float(v)) for v in b]
+    basis = _nullspace(Ae, k)
+    if not basis:
+        return {"verified": False, "dimension": 0, "value": float("nan")}
+    if len(basis) == 1:
+        lam = basis[0]
+        if sum(lam) < 0:
+            lam = [-v for v in lam]
+    else:
+        N = np.array([[float(v) for v in vec] for vec in basis]).T
+        res = linprog(b @ N, A_ub=-N, b_ub=np.zeros(k), A_eq=np.ones((1, k)) @ N, b_eq=[1.0],
+                      bounds=[(None, None)] * N.shape[1], method="highs")
+        if res.status != 0:
+            return {"verified": False, "dimension": len(basis), "value": float("nan")}
+        c = [Fraction(float(v)).limit_denominator(10 ** 12) for v in res.x]
+        lam = [sum(ci * vec[i] for ci, vec in zip(c, basis)) for i in range(k)]
+    value = sum(l * bi for l, bi in zip(lam, be))
+    ok = all(v >= 0 for v in lam) and sum(lam) > 0 and value < 0
+    return {"verified": bool(ok), "dimension": len(basis), "value": float(value / sum(lam)) if sum(lam) else float("nan")}
 
 
 def conflict_set(form, plots, scales, G, eps=1e-3, limit=400):
     X, d, y = stack(plots, form, scales, G)
-    theta, _, s, duals, viol = solve(X, d, y, margin=False, C=1.0, eps=eps)
-    if viol <= 1e-7:
+    delta_all = max_separation(X, d, y)
+    if delta_all > 0:
         return None
+    theta, _, s, duals, viol = solve(X, d, y, margin=False, C=1.0, eps=0.0)
+    if viol <= 1e-9:
+        return {"minimal": None, "size": 0, "helly_bound": X.shape[1] + 1, "pairs": [], "delta_set": float("nan"),
+                "delta_all": delta_all, "verified": False, "degenerate": True}
     support = np.flatnonzero(duals > 1e-9)
     minimal = support.size <= limit
     rows = list(support[np.argsort(-duals[support])])
     if minimal:
         for k in list(rows):
             trial = [r for r in rows if r != k]
-            if trial and _infeasible(X, d, y, trial, eps):
+            if trial and _infeasible(X, d, y, trial, 0.0):
                 rows = trial
+    cert = farkas_certificate(X, d, y, rows) if minimal else {"verified": False, "dimension": None,
+                                                               "value": float("nan")}
     own, loc = owners(plots)
     out = []
     for r in rows[:limit]:
@@ -800,7 +1028,8 @@ def conflict_set(form, plots, scales, G, eps=1e-3, limit=400):
         out.append({"plot": p.name, "tree_i": str(p.names[a]), "tree_j": str(p.names[b]), "edge": bool(y[r]),
                     "d": float(d[r]), "s_at_min_violation": float(s[r])})
     return {"minimal": minimal, "size": len(out), "helly_bound": X.shape[1] + 1, "pairs": out,
-            "delta_set": max_separation(X, d, y, rows), "delta_all": max_separation(X, d, y)}
+            "delta_set": max_separation(X, d, y, rows), "delta_all": delta_all, "verified": cert["verified"],
+            "farkas_dimension": cert["dimension"], "farkas_value": cert["value"], "degenerate": False}
 
 
 def fit_power(plots, G, labels, attr="dbh", lo=0.25, hi=1.25, step=0.05, C=1000.0):
@@ -836,11 +1065,23 @@ def distance_threshold(plots):
     return float(d[o][int(np.argmax(2 * tp / (tp + fp + y.sum())))])
 
 
-def free_radii(plot, margin=False):
+def free_design(plot):
     m, n = plot.m, plot.n
-    X = csr_matrix((np.ones(2 * m), (np.r_[np.arange(m), np.arange(m)], np.r_[plot.i, plot.j])), shape=(m, n))
-    theta, t, s, _, viol = solve(X, plot.d, plot.y, margin=margin, C=1000.0, theta_lb=0.0)
+    return csr_matrix((np.ones(2 * m), (np.r_[np.arange(m), np.arange(m)], np.r_[plot.i, plot.j])), shape=(m, n))
+
+
+def free_radii(plot, margin=False, eps=1e-3):
+    theta, t, s, _, viol = solve(free_design(plot), plot.d, plot.y, margin=margin, C=1000.0, eps=eps, theta_lb=0.0)
     return theta, s, viol
+
+
+def free_separation(plot):
+    return max_separation(free_design(plot), plot.d, plot.y, theta_lb=0.0)
+
+
+def bitterlich(plot, fa):
+    dbh = plot.attrs["dbh"]
+    return plot.d <= np.maximum(dbh[plot.i], dbh[plot.j]) / (2.0 * np.sqrt(fa))
 
 
 def pair_features(plot, attrs, G):
@@ -864,9 +1105,11 @@ class Logistic:
     attrs: tuple
     G: int
 
+    def score(self, plot):
+        return ((pair_features(plot, self.attrs, self.G) - self.mu) / self.sd) @ self.w + self.b - self.thr
+
     def predict(self, plot):
-        z = ((pair_features(plot, self.attrs, self.G) - self.mu) / self.sd) @ self.w + self.b
-        return z >= self.thr
+        return self.score(plot) >= 0
 
 
 def fit_logistic(plots, attrs, G, lam=1e-4):
@@ -898,7 +1141,66 @@ TRUTHS = {
                     ("dbh", "id", "sp"): {"110": 0.10, "210": 0.11, "410": 0.13, "other": 0.12}},
     "sqrt_z": {("1", "id", "all"): 0.5, ("dbh", "sqrt", "all"): 1.1, ("z", "id", "all"): 0.3},
     "pair": {("1", "id", "all"): 3.0, ("dbh", "id", "all"): 0.12, ("dbh", "absdiff"): -0.05},
+    "three_terms": {("1", "id", "all"): 0.5, ("dbh", "sqrt", "all"): 1.1, ("z", "id", "all"): 0.3,
+                    ("dbh", "absdiff"): -0.04},
 }
+POWER = {"id": 1.0, "sqrt": 0.5, "sq": 2.0, "cube": 3.0, "p033": 0.33, "p067": 0.67, "p075": 0.75, "p125": 1.25,
+         "p150": 1.5}
+
+
+def exponent(t):
+    if t in POWER:
+        return POWER[t]
+    return int(t[1:]) / 100 if len(t) == 4 and t[0] == "g" and t[1:].isdigit() else None
+
+
+def _node_match(a1, t1, a2, t2, tol):
+    if a1 != a2:
+        return False
+    if t1 == t2:
+        return True
+    e1, e2 = exponent(t1), exponent(t2)
+    return (free_exponent(t1) or free_exponent(t2)) and e1 is not None and e2 is not None and abs(e1 - e2) <= tol
+
+
+def structural(found, truth, tol=0.05):
+    fn = [(a, t) for a, t, _ in found.node if a != "1"]
+    tn = [(a, t) for a, t, _ in truth.node if a != "1"]
+    used, tp = set(), 0
+    for a2, t2 in tn:
+        k = next((k for k, (a1, t1) in enumerate(fn) if k not in used and _node_match(a1, t1, a2, t2, tol)), None)
+        if k is not None:
+            used.add(k)
+            tp += 1
+    tp += len(set(found.pair) & set(truth.pair))
+    nf, nt = len(fn) + len(found.pair), len(tn) + len(truth.pair)
+    return {"struct_precision": tp / nf if nf else float("nan"), "struct_recall": tp / nt if nt else float("nan"),
+            "struct_F1": 2 * tp / (nf + nt) if nf + nt else float("nan"), "false_terms": nf - tp,
+            "missed_terms": nt - tp}
+
+
+def same_structure(found, truth, tol=0.05):
+    if set(found.pair) != set(truth.pair) or len(found.node) != len(truth.node):
+        return False
+    used = set()
+    for a2, t2, s2 in truth.node:
+        k = next((k for k, (a1, t1, s1) in enumerate(found.node)
+                  if k not in used and s1 == s2 and _node_match(a1, t1, a2, t2, tol)), None)
+        if k is None:
+            return False
+        used.add(k)
+    return True
+
+
+def subset_plot(p, keep):
+    keep = np.sort(np.asarray(keep))
+    A = np.zeros((p.n, p.n), bool)
+    A[p.i, p.j] = p.y
+    A[p.j, p.i] = p.y
+    i, j = np.triu_indices(len(keep), 1)
+    xy = p.xy[keep]
+    return Plot(p.name, p.names[keep], xy, {a: v[keep] for a, v in p.attrs.items()}, p.species[keep], p.group[keep],
+                i, j, distances(xy, i, j), A[np.ix_(keep, keep)][i, j])
 
 
 def truth_model(name, labels):
